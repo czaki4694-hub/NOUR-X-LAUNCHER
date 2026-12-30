@@ -1,0 +1,325 @@
+name: Build NOUR X LAUNCHER
+
+# Professional smart workflow:
+#  - Finds the project ZIP in the repo and extracts it automatically
+#    (or builds the repo directly when there is no ZIP)
+#  - Detects the real project root even when the ZIP nests folders
+#  - Builds with Gradle Wrapper, falls back to build.sh / system Gradle
+#  - On failure: retries Debug only, then uploads full logs + a report
+#  - Always uploads every APK it managed to produce
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "**.zip"
+      - "**.gradle"
+      - "**.gradle.kts"
+      - "**.java"
+      - "**.kt"
+      - "**.xml"
+      - ".github/workflows/build.yml"
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "ZIP file to extract (leave empty to auto-detect)"
+        required: false
+        default: ""
+      build_type:
+        description: "What to build"
+        required: true
+        default: "both"
+        type: choice
+        options: [both, debug, release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: "17"
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true"
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # ---------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ---------------------------------------------------------------
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ---------------------------------------------------------------
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept SDK licences and install platform tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" || \
+            echo "::warning::SDK component install reported an issue, continuing"
+
+      # ---------------------------------------------------------------
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      # ---------------------------------------------------------------
+      - name: Find and extract project ZIP
+        id: extract
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p build-logs artifacts extracted
+
+          ZIP_INPUT="${{ github.event.inputs.zip_path }}"
+          ZIP_FILE=""
+
+          if [ -n "$ZIP_INPUT" ]; then
+            if [ -f "$ZIP_INPUT" ]; then
+              ZIP_FILE="$ZIP_INPUT"
+            else
+              echo "::warning::Requested ZIP '$ZIP_INPUT' not found, auto-detecting instead"
+            fi
+          fi
+
+          if [ -z "$ZIP_FILE" ]; then
+            # Newest ZIP in the repo (ignoring .git), so re-uploading a
+            # newer project ZIP is enough to build the new version.
+            ZIP_FILE="$(find . -path ./.git -prune -o -type f -iname '*.zip' -print \
+                        -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)"
+          fi
+
+          if [ -n "$ZIP_FILE" ] && [ -f "$ZIP_FILE" ]; then
+            echo "📦 Found ZIP: $ZIP_FILE"
+            echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
+
+            if ! unzip -tq "$ZIP_FILE" > build-logs/zip-test.log 2>&1; then
+              echo "::error::ZIP file is corrupted: $ZIP_FILE"
+              cat build-logs/zip-test.log
+              exit 1
+            fi
+
+            # Extract, tolerating junk entries and duplicate names.
+            unzip -o -q "$ZIP_FILE" -d extracted || {
+              echo "::warning::unzip reported warnings, checking extracted content"
+            }
+
+            # Remove macOS / Windows junk that can confuse Gradle.
+            rm -rf extracted/__MACOSX
+            find extracted -name '.DS_Store' -delete 2>/dev/null || true
+            find extracted -name 'Thumbs.db' -delete 2>/dev/null || true
+
+            echo "📂 Extracted content:"
+            find extracted -maxdepth 3 | head -n 60
+          else
+            echo "ℹ️ No ZIP found, building the repository as-is"
+            echo "zip_file=" >> "$GITHUB_OUTPUT"
+            cp -a . extracted/repo-copy 2>/dev/null || true
+          fi
+
+      # ---------------------------------------------------------------
+      - name: Detect project root
+        id: detect
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          # A real Android project root contains settings.gradle(.kts),
+          # a root build.gradle(.kts), gradlew, or our build.sh.
+          # Prefer the shallowest match that also has gradlew/build.sh.
+          ROOT=""
+          BEST_SCORE=999
+
+          while IFS= read -r marker; do
+            dir="$(dirname "$marker")"
+            depth="$(echo "$dir" | awk -F/ '{print NF}')"
+            score=$depth
+            [ -f "$dir/gradlew" ] && score=$((score - 5))
+            [ -f "$dir/build.sh" ] && score=$((score - 3))
+            [ -f "$dir/settings.gradle" ] && score=$((score - 2))
+            [ -f "$dir/settings.gradle.kts" ] && score=$((score - 2))
+            if [ "$score" -lt "$BEST_SCORE" ]; then
+              BEST_SCORE=$score
+              ROOT="$dir"
+            fi
+          done < <(find extracted -maxdepth 5 \( \
+                     -name 'settings.gradle' -o -name 'settings.gradle.kts' \
+                     -o -name 'gradlew' -o -name 'build.sh' \) \
+                   -not -path '*/.git/*' 2>/dev/null)
+
+          if [ -z "$ROOT" ]; then
+            echo "::error::No Android project found (no settings.gradle, gradlew or build.sh)"
+            echo "Searched content:"
+            find extracted -maxdepth 4 | head -n 100
+            exit 1
+          fi
+
+          echo "✅ Project root: $ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+          chmod +x "$ROOT/gradlew" 2>/dev/null || true
+          chmod +x "$ROOT/build.sh" 2>/dev/null || true
+          # Fix Windows line endings that break shell scripts on Linux.
+          sed -i 's/\r$//' "$ROOT/gradlew" "$ROOT/build.sh" 2>/dev/null || true
+
+          ls -la "$ROOT"
+
+      # ---------------------------------------------------------------
+      - name: Build APK (with smart fallbacks)
+        id: build
+        shell: bash
+        working-directory: ${{ steps.detect.outputs.root }}
+        run: |
+          set -uo pipefail
+          LOG_DIR="$GITHUB_WORKSPACE/build-logs"
+          mkdir -p "$LOG_DIR"
+
+          BUILD_TYPE="${{ github.event.inputs.build_type }}"
+          [ -z "$BUILD_TYPE" ] && BUILD_TYPE="both"
+
+          case "$BUILD_TYPE" in
+            debug)   TASKS="assembleDebug" ;;
+            release) TASKS="assembleRelease" ;;
+            *)       TASKS="assembleDebug assembleRelease" ;;
+          esac
+
+          run_and_log() {
+            local name="$1"; shift
+            echo "▶️ $name: $*"
+            "$@" 2>&1 | tee "$LOG_DIR/$name.log"
+            return "${PIPESTATUS[0]}"
+          }
+
+          SUCCESS=0
+          METHOD="none"
+
+          # --- Attempt 1: Gradle Wrapper -------------------------------
+          if [ -f ./gradlew ]; then
+            if run_and_log gradle-wrapper ./gradlew $TASKS --stacktrace --warning-mode=summary; then
+              SUCCESS=1; METHOD="gradle-wrapper ($TASKS)"
+            else
+              echo "::warning::Gradle Wrapper build failed, trying fallbacks"
+            fi
+          fi
+
+          # --- Attempt 2: Debug only (release signing/minify issues) ---
+          if [ "$SUCCESS" -eq 0 ] && [ -f ./gradlew ] && [ "$BUILD_TYPE" = "both" ]; then
+            if run_and_log gradle-debug-only ./gradlew assembleDebug --stacktrace; then
+              SUCCESS=1; METHOD="gradle-wrapper (assembleDebug only)"
+              echo "::warning::Release build failed, Debug APK was produced instead"
+            fi
+          fi
+
+          # --- Attempt 3: project build.sh (aapt2 + javac + d8) --------
+          if [ "$SUCCESS" -eq 0 ] && [ -f ./build.sh ]; then
+            if run_and_log build-sh bash ./build.sh; then
+              SUCCESS=1; METHOD="build.sh"
+            else
+              echo "::warning::build.sh failed"
+            fi
+          fi
+
+          # --- Attempt 4: system Gradle --------------------------------
+          if [ "$SUCCESS" -eq 0 ] && command -v gradle > /dev/null 2>&1; then
+            if run_and_log system-gradle gradle $TASKS --stacktrace; then
+              SUCCESS=1; METHOD="system-gradle ($TASKS)"
+            fi
+          fi
+
+          echo "method=$METHOD" >> "$GITHUB_OUTPUT"
+          echo "success=$SUCCESS" >> "$GITHUB_OUTPUT"
+
+          if [ "$SUCCESS" -eq 0 ]; then
+            echo "::error::All build attempts failed, see uploaded build-logs"
+            # Show the most useful error lines right in the job log.
+            grep -iE 'error|failed|exception|what went wrong' -A 3 \
+              "$LOG_DIR"/*.log 2>/dev/null | head -n 120 || true
+            exit 1
+          fi
+
+          echo "✅ Build succeeded via: $METHOD"
+
+      # ---------------------------------------------------------------
+      - name: Collect APKs
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p artifacts
+          COUNT=0
+          while IFS= read -r apk; do
+            name="$(basename "$apk")"
+            # Avoid name clashes between debug/release folders.
+            dest="artifacts/$name"
+            [ -f "$dest" ] && dest="artifacts/$(basename "$(dirname "$apk")")-$name"
+            cp -v "$apk" "$dest"
+            COUNT=$((COUNT + 1))
+          done < <(find extracted -type f -name '*.apk' -not -path '*/.git/*' 2>/dev/null)
+
+          echo "📱 APKs collected: $COUNT"
+          ls -lh artifacts/ || true
+
+          if [ "$COUNT" -eq 0 ] && [ "${{ steps.build.outputs.success }}" = "1" ]; then
+            echo "::warning::Build reported success but no APK was found"
+          fi
+
+      # ---------------------------------------------------------------
+      - name: Write build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## 📱 NOUR X LAUNCHER build"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| ZIP | \`${{ steps.extract.outputs.zip_file }}\` |"
+            echo "| Project root | \`${{ steps.detect.outputs.root }}\` |"
+            echo "| Method | ${{ steps.build.outputs.method }} |"
+            echo "| Result | ${{ steps.build.outputs.success == '1' && '✅ Success' || '❌ Failed (see build-logs)' }} |"
+            echo ""
+            echo "### APKs"
+            ls -1 artifacts/ 2>/dev/null | sed 's/^/- /' || echo "- none"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------
+      - name: Upload APKs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOUR-X-LAUNCHER-APKs
+          path: artifacts/*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs (always, for debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build-logs/
+          if-no-files-found: ignore
+          retention-days: 14
